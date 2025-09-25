@@ -1,0 +1,44 @@
+CREATE OR ALTER PROCEDURE dbo.usp_list_orders
+  @customer_id   INT           = NULL,
+  @status        NVARCHAR(30)  = NULL,
+  @page          INT           = 1,
+  @page_size     INT           = 20
+AS
+BEGIN
+  SET NOCOUNT ON;
+
+  IF @page < 1 SET @page = 1;
+  IF @page_size < 1 SET @page_size = 20;
+
+  ;WITH base AS (
+    SELECT
+      o.order_id,
+      o.customer_id,
+      o.shipping_add_id,
+      o.order_status,
+      o.ordered_at,
+      CAST(ISNULL(SUM(oi.quantity * oi.unit_price), 0.00) AS DECIMAL(18,2)) AS order_total
+    FROM dbo.orders AS o
+    LEFT JOIN dbo.order_items AS oi           -- fixed table name
+      ON oi.order_id = o.order_id
+    WHERE
+      (@customer_id IS NULL OR o.customer_id = @customer_id)
+      AND (@status IS NULL OR o.order_status = @status)
+    GROUP BY
+      o.order_id, o.customer_id, o.shipping_add_id, o.order_status, o.ordered_at
+  )
+  SELECT
+    order_id, customer_id, shipping_add_id, order_status, ordered_at, order_total
+  FROM base
+  ORDER BY ordered_at DESC, order_id DESC
+  OFFSET (@page - 1) * @page_size ROWS
+  FETCH NEXT @page_size ROWS ONLY;
+
+  -- total rows for pagination (same filters as above)
+  SELECT COUNT(*) AS total_rows
+  FROM dbo.orders AS o
+  WHERE
+    (@customer_id IS NULL OR o.customer_id = @customer_id)
+    AND (@status IS NULL OR o.order_status = @status);
+END
+GO

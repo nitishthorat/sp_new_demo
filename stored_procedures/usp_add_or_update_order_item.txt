@@ -1,0 +1,129 @@
+CREATE OR ALTER PROCEDURE dbo.usp_add_or_update_order_item
+    @order_id   INT,
+    @product_id INT,
+    @quantity   INT        -- uses the actual column name 'quantity'
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    ----------------------------------------------------------------------
+    -- Basic validation
+    ----------------------------------------------------------------------
+    IF @quantity IS NULL OR @quantity <= 0
+        THROW 50010, 'Quantity must be a positive integer.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.orders WHERE order_id = @order_id)
+        THROW 50011, 'Order not found.', 1;
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.products WHERE product_id = @product_id AND active = 1)
+        THROW 50012, 'Product not found or inactive.', 1;
+
+    ----------------------------------------------------------------------
+    -- Transaction handling that plays well with nesting
+    ----------------------------------------------------------------------
+    DECLARE @startedTran BIT = 0;
+
+    IF @@TRANCOUNT = 0
+    BEGIN
+        SET @startedTran = 1;
+        BEGIN TRAN;
+    END
+    ELSE
+    BEGIN
+        SAVE TRAN usp_add_or_update_order_item_sp;
+    END
+
+    BEGIN TRY
+        ------------------------------------------------------------------
+        -- Upsert into dbo.order_items
+        --   - If row exists: update quantity and refresh unit_price
+        --   - If not: insert with current product price
+        ------------------------------------------------------------------
+        DECLARE @current_price DECIMAL(18,2);
+
+        SELECT @current_price = price
+        FROM dbo.products
+        WHERE product_id = @product_id;
+
+        IF EXISTS (
+            SELECT 1
+            FROM dbo.order_items
+            WHERE order_id = @order_id AND product_id = @product_id
+        )
+        BEGIN
+            UPDATE dbo.order_items
+            SET quantity   = @quantity,        -- <-- column is 'quantity'
+                unit_price = @current_price
+            WHERE order_id = @order_id
+              AND product_id = @product_id;
+        END
+        ELSE
+        BEGIN
+            INSERT INTO dbo.order_items (order_id, product_id, quantity, unit_price)
+            VALUES (@order_id, @product_id, @quantity, @current_price);
+        END
+
+        ------------------------------------------------------------------
+        -- Commit only if we started the transaction
+        ------------------------------------------------------------------
+        IF @startedTran = 1
+            COMMIT;
+
+        ------------------------------------------------------------------
+        -- Return: order summary (with recalculated total) + the updated line
+        ------------------------------------------------------------------
+        ;WITH lines AS (
+            SELECT
+                oi.order_id,
+                oi.product_id,
+                oi.quantity,
+                oi.unit_price,
+                line_total = CAST(oi.quantity * oi.unit_price AS DECIMAL(18,2))
+            FROM dbo.order_items oi
+            WHERE oi.order_id = @order_id
+        )
+        SELECT
+            o.order_id,
+            o.customer_id,
+            o.shipping_add_id,
+            o.order_status,
+            o.ordered_at,
+            order_total = CAST(SUM(l.line_total) AS DECIMAL(18,2))
+        FROM dbo.orders o
+        JOIN lines l ON l.order_id = o.order_id
+        GROUP BY
+            o.order_id, o.customer_id, o.shipping_add_id, o.order_status, o.ordered_at;
+
+        SELECT
+            oi.order_id,
+            oi.product_id,
+            oi.quantity,                                   -- <-- returns 'quantity'
+            oi.unit_price,
+            CAST(oi.quantity * oi.unit_price AS DECIMAL(18,2)) AS line_total
+        FROM dbo.order_items oi
+        WHERE oi.order_id = @order_id
+          AND oi.product_id = @product_id;
+
+        RETURN;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0
+        BEGIN
+            IF @startedTran = 1
+                ROLLBACK;
+            ELSE
+                ROLLBACK TRAN usp_add_or_update_order_item_sp;
+        END;
+
+        DECLARE @errnum   INT = ERROR_NUMBER(),
+                @severity INT = ERROR_SEVERITY(),
+                @state    INT = ERROR_STATE(),
+                @line     INT = ERROR_LINE(),
+                @proc     NVARCHAR(200) = ERROR_PROCEDURE(),
+                @msg      NVARCHAR(4000) = ERROR_MESSAGE();
+
+        ;THROW @errnum, @msg, 1;
+    END CATCH
+END
+GO

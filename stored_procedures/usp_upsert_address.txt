@@ -1,0 +1,44 @@
+CREATE PROCEDURE dbo.usp_upsert_address 
+  @customer_id INT, 
+  @line1 NVARCHAR(200), 
+  @city  NVARCHAR(100), 
+  @state NVARCHAR(100) = NULL, 
+  @postal_code NVARCHAR(50) = NULL, 
+  @country NVARCHAR(100), 
+  @is_default BIT = 0 
+AS 
+BEGIN 
+  SET NOCOUNT ON; 
+ 
+  IF NOT EXISTS (SELECT 1 FROM dbo.customers WHERE customerId = @customer_id) 
+    THROW 50041, 'Invalid customer_id.', 1; 
+ 
+  DECLARE @address_id INT = ( 
+    SELECT TOP 1 address_id 
+    FROM dbo.addresses 
+    WHERE customer_id=@customer_id AND line1=@line1 AND city=@city AND COALESCE(state,'')=COALESCE(@state,'') 
+      AND COALESCE(postal_code,'')=COALESCE(@postal_code,'') AND country=@country 
+    ORDER BY address_id 
+  ); 
+ 
+  IF @address_id IS NULL 
+  BEGIN 
+    INSERT dbo.addresses (customer_id, line1, city, state, postal_code, country, is_default) 
+    VALUES (@customer_id, @line1, @city, @state, @postal_code, @country, @is_default); 
+    SET @address_id = SCOPE_IDENTITY(); 
+  END 
+  ELSE 
+  BEGIN 
+    UPDATE dbo.addresses 
+      SET is_default = @is_default 
+    WHERE address_id = @address_id; 
+  END 
+ 
+  -- If we set a default, unset others for this customer 
+  IF @is_default = 1 
+    UPDATE dbo.addresses 
+      SET is_default = 0 
+    WHERE customer_id = @customer_id AND address_id <> @address_id; 
+ 
+  SELECT @address_id AS address_id; 
+END 
